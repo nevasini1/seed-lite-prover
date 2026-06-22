@@ -131,47 +131,61 @@ class TacticState:
 def parse(repl_goal_text: str) -> TacticState:
     """Parse the REPL's rendered goal text into a TacticState.
 
-    Robust to leading/trailing whitespace, multiple goals separated by blank
-    lines, optional `case <name>` headers, and multi-name hypothesis lines.
-    Anything we can't parse becomes a hypothesis with empty names + the line
-    text as the type — so we lose nothing and the rendered output remains
-    informative even on edge cases.
+    Robust to leading/trailing whitespace, multiple goals, optional
+    `case <name>` headers, and multi-name hypothesis lines. Anything we can't
+    parse becomes a hypothesis with empty names + the line text as the type —
+    so we lose nothing and the rendered output remains informative even on
+    edge cases.
+
+    Goal boundaries are driven by structure (a `⊢` turnstile terminates a
+    goal; a `case <name>` header begins one), NOT solely by blank-line
+    separation. This matters because the REPL's `{tactic, proofState}`
+    response returns `goals` as a *list*, which `lean_repl.apply_tactic`
+    joins with single newlines — so multi-goal states arrive with no blank
+    line between them. The earlier blank-line-only splitter collapsed every
+    such state into a single goal (keeping only the last `⊢`), corrupting
+    BFS prompts and the goal count. Splitting on `⊢`/`case` handles both the
+    blank-line-separated and newline-joined renderings.
     """
     if not repl_goal_text or not repl_goal_text.strip():
         return TacticState(goals=[])
 
-    # Split into per-goal blocks at blank lines
-    blocks: list[list[str]] = [[]]
-    for ln in repl_goal_text.splitlines():
-        if not ln.strip():
-            if blocks[-1]:
-                blocks.append([])
-        else:
-            blocks[-1].append(ln)
-    blocks = [b for b in blocks if b]
-
     state = TacticState()
-    for block in blocks:
-        goal = Goal()
-        for ln in block:
-            stripped = ln.strip()
-            mc = _CASE_LINE.match(stripped)
-            if mc:
-                goal.case = mc.group(1)
-                continue
-            mg = _GOAL_LINE.match(stripped)
-            if mg:
-                goal.goal_type = mg.group(1)
-                continue
-            mh = _HYP_LINE.match(stripped)
-            if mh:
-                names = mh.group(1).split()
-                type_str = mh.group(2)
-                goal.hypotheses.append(Hypothesis(names=names, type_str=type_str))
-                continue
-            # Couldn't parse — preserve as a raw "type" hypothesis with no
-            # binder names so it still contributes symbols to retrieval.
-            goal.hypotheses.append(Hypothesis(names=[], type_str=stripped))
-        if goal.goal_type or goal.hypotheses or goal.case:
-            state.goals.append(goal)
+    current = Goal()
+
+    def flush() -> None:
+        nonlocal current
+        if current.goal_type or current.hypotheses or current.case:
+            state.goals.append(current)
+        current = Goal()
+
+    for ln in repl_goal_text.splitlines():
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        mc = _CASE_LINE.match(stripped)
+        if mc:
+            # A `case` header starts a fresh goal (the previous one, if any
+            # non-empty, may not have ended in a turnstile — flush it).
+            flush()
+            current.case = mc.group(1)
+            continue
+        mg = _GOAL_LINE.match(stripped)
+        if mg:
+            current.goal_type = mg.group(1)
+            # The turnstile terminates this goal; subsequent lines belong to
+            # the next one.
+            flush()
+            continue
+        mh = _HYP_LINE.match(stripped)
+        if mh:
+            names = mh.group(1).split()
+            type_str = mh.group(2)
+            current.hypotheses.append(Hypothesis(names=names, type_str=type_str))
+            continue
+        # Couldn't parse — preserve as a raw "type" hypothesis with no binder
+        # names so it still contributes symbols to retrieval.
+        current.hypotheses.append(Hypothesis(names=[], type_str=stripped))
+
+    flush()
     return state
